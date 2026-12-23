@@ -386,6 +386,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           STAGING_TAG: ${{ needs.prepare.outputs.staging_tag }}
         run: |
-          if [[ -n "$STAGING_TAG" ]] && gh release view "$STAGING_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release delete "$STAGING_TAG" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+          if [[ -n "$STAGING_TAG" ]]; then
+            if gh release view "$STAGING_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release delete "$STAGING_TAG" --repo "$GITHUB_REPOSITORY" --yes
+            fi
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$STAGING_TAG" >/dev/null 2>&1; then
+              gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$STAGING_TAG"
+            fi
           fi
