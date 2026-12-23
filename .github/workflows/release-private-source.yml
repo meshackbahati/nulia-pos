@@ -1,0 +1,391 @@
+name: Build all apps from private source
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Private source branch or tag to build
+        required: true
+        default: proprietary
+        type: string
+      release_tag:
+        description: Existing public release tag whose app assets should be replaced
+        required: true
+        default: v1.19.3
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nulia-public-release-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+env:
+  VITE_API_URL: https://api.nuliapos.app/api
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      source_sha: ${{ steps.source.outputs.sha }}
+      version: ${{ steps.version.outputs.version }}
+      staging_tag: ${{ steps.staging.outputs.tag }}
+    steps:
+      - name: Require private source token
+        env:
+          PRIVATE_SOURCE_TOKEN: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+        run: |
+          if [[ -z "$PRIVATE_SOURCE_TOKEN" ]]; then
+            echo "Add the PRIVATE_SOURCE_TOKEN Actions secret to this repository." >&2
+            exit 1
+          fi
+
+      - name: Verify existing public release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
+
+      - name: Checkout private source
+        uses: actions/checkout@v4
+        with:
+          repository: meshackbahati/bordershop
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+          path: source
+          persist-credentials: false
+
+      - name: Pin source commit
+        id: source
+        working-directory: source
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Validate release tag matches app version
+        id: version
+        working-directory: source
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          version="$(node -p "require('./ui/package.json').version")"
+          release_version="${RELEASE_TAG#v}"
+          if [[ "$version" != "$release_version" ]]; then
+            echo "Source version $version does not match release tag $RELEASE_TAG." >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Create temporary draft for the platform builds
+        id: staging
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="nulia-staging-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft \
+            --title "Nulia staging build ${GITHUB_RUN_ID}" \
+            --notes "Temporary release assets; removed automatically after this workflow." \
+            --target "$GITHUB_SHA"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  android:
+    needs: prepare
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: source/ui
+    steps:
+      - name: Checkout pinned private source
+        uses: actions/checkout@v4
+        with:
+          repository: meshackbahati/bordershop
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          token: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+          path: source
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: source/ui/package-lock.json
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          for i in 1 2 3; do
+            npm ci && exit 0
+            echo "npm ci failed (attempt $i)"
+            sleep 30
+          done
+          exit 1
+
+      - name: Configure production API and build web assets
+        shell: bash
+        run: |
+          printf 'VITE_API_URL=%s\n' "$VITE_API_URL" > .env.production
+          npm run build
+          grep -R --fixed-strings "$VITE_API_URL" dist >/dev/null
+
+      - name: Sync Capacitor and apply Java 17 patch
+        run: |
+          npx cap sync android
+          bash patch-java17.sh
+
+      - name: Build release APK
+        run: cd android && ./gradlew assembleRelease --no-daemon
+
+      - name: Sign APK
+        run: |
+          curl --fail --location --retry 3 --output /tmp/uber-apk-signer.jar https://github.com/patrickfav/uber-apk-signer/releases/download/v1.3.0/uber-apk-signer-1.3.0.jar
+          java -jar /tmp/uber-apk-signer.jar -a android/app/build/outputs/apk/release/app-release-unsigned.apk --overwrite
+
+      - name: Stage Android APK
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          mkdir -p staging-assets
+          cp android/app/build/outputs/apk/release/app-release-unsigned.apk "staging-assets/Nulia-v${VERSION}-release.apk"
+
+      - name: Upload APK to temporary draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STAGING_TAG: ${{ needs.prepare.outputs.staging_tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: gh release upload "$STAGING_TAG" --repo "$GITHUB_REPOSITORY" "staging-assets/Nulia-v${VERSION}-release.apk"
+
+  desktop-linux:
+    needs: prepare
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: source/ui
+    steps:
+      - name: Checkout pinned private source
+        uses: actions/checkout@v4
+        with:
+          repository: meshackbahati/bordershop
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          token: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+          path: source
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: source/ui/package-lock.json
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          for i in 1 2 3; do
+            npm ci && exit 0
+            echo "npm ci failed (attempt $i)"
+            sleep 30
+          done
+          exit 1
+
+      - name: Configure production API and build Electron assets
+        shell: bash
+        run: |
+          printf 'VITE_API_URL=%s\n' "$VITE_API_URL" > .env.production
+          npm run build:electron
+          grep -R --fixed-strings "$VITE_API_URL" dist >/dev/null
+
+      - name: Install pacman build dependency
+        run: sudo apt-get update && sudo apt-get install -y libarchive-tools
+
+      - name: Build Linux installers
+        run: npx electron-builder --linux AppImage deb pacman --publish never
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 'true'
+          GH_TOKEN: ''
+
+      - name: Smoke test packaged Linux Electron app
+        run: xvfb-run -a node --test tests/electron-runtime-smoke.test.mjs
+        env:
+          RUN_ELECTRON_SMOKE: '1'
+
+      - name: Upload Linux installers to temporary draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STAGING_TAG: ${{ needs.prepare.outputs.staging_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          debs=(dist-electron/*.deb)
+          appimages=(dist-electron/*.AppImage)
+          pacman_packages=(dist-electron/*.pkg.tar.zst)
+          if [[ ${#debs[@]} -ne 1 || ${#appimages[@]} -ne 1 || ${#pacman_packages[@]} -ne 1 ]]; then
+            echo "Expected one deb, one AppImage, and one pacman package." >&2
+            exit 1
+          fi
+          gh release upload "$STAGING_TAG" --repo "$GITHUB_REPOSITORY" "${debs[@]}" "${appimages[@]}" "${pacman_packages[@]}"
+
+  desktop-windows:
+    needs: prepare
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: source/ui
+    steps:
+      - name: Checkout pinned private source
+        uses: actions/checkout@v4
+        with:
+          repository: meshackbahati/bordershop
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          token: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+          path: source
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: source/ui/package-lock.json
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          for i in 1 2 3; do
+            npm ci && exit 0
+            echo "npm ci failed (attempt $i)"
+            sleep 30
+          done
+          exit 1
+
+      - name: Configure production API and build Electron assets
+        shell: bash
+        run: |
+          printf 'VITE_API_URL=%s\n' "$VITE_API_URL" > .env.production
+          npm run build:electron
+          grep -R --fixed-strings "$VITE_API_URL" dist >/dev/null
+
+      - name: Run desktop regression tests
+        run: node --test tests/browser-storage.test.mjs tests/electron-dist-assets.test.mjs tests/electron-relative-assets.test.mjs tests/pwa-shell.test.mjs tests/software-compositing.test.mjs
+
+      - name: Build Windows installer
+        run: npx electron-builder --win nsis --publish never
+        env:
+          GH_TOKEN: ''
+
+      - name: Smoke test packaged Windows Electron app
+        run: node --test tests/electron-runtime-smoke.test.mjs
+        env:
+          RUN_ELECTRON_SMOKE: '1'
+
+      - name: Stage Windows installer
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          installer="dist-electron/Nulia Setup ${VERSION}.exe"
+          test -f "$installer"
+          mkdir -p staging-assets
+          cp "$installer" "staging-assets/Nulia.Setup.${VERSION}.exe"
+
+      - name: Upload Windows installer to temporary draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STAGING_TAG: ${{ needs.prepare.outputs.staging_tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: gh release upload "$STAGING_TAG" --repo "$GITHUB_REPOSITORY" "staging-assets/Nulia.Setup.${VERSION}.exe"
+
+  publish:
+    needs: [prepare, android, desktop-linux, desktop-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all staged platform assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STAGING_TAG: ${{ needs.prepare.outputs.staging_tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          mkdir -p staging-assets
+          gh release download "$STAGING_TAG" --repo "$GITHUB_REPOSITORY" --dir staging-assets
+          for asset in \
+            "Nulia-v${VERSION}-release.apk" \
+            "Nulia.Setup.${VERSION}.exe" \
+            "nulia-${VERSION}-x86_64.AppImage" \
+            "nulia_${VERSION}_amd64.deb" \
+            "nulia-${VERSION}-x64.pkg.tar.zst"; do
+            test -f "staging-assets/$asset" || { echo "Missing staged asset: $asset" >&2; exit 1; }
+          done
+
+      - name: Replace platform assets on existing public release with rollback
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected_assets=(
+            "Nulia-v${VERSION}-release.apk"
+            "Nulia.Setup.${VERSION}.exe"
+            "nulia-${VERSION}-x86_64.AppImage"
+            "nulia_${VERSION}_amd64.deb"
+            "nulia-${VERSION}-x64.pkg.tar.zst"
+          )
+          mkdir -p release-backup
+          for asset in "${expected_assets[@]}"; do
+            gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$asset" --dir release-backup
+            test -f "release-backup/$asset"
+          done
+          restore_on_failure() {
+            status=$?
+            trap - EXIT
+            if [[ $status -ne 0 ]]; then
+              echo "Publishing failed; restoring the previous release assets." >&2
+              for asset in "${expected_assets[@]}"; do
+                gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber "release-backup/$asset" || \
+                  echo "Failed to restore $asset; manual recovery may be required." >&2
+              done
+            fi
+            exit "$status"
+          }
+          trap restore_on_failure EXIT
+          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+            "staging-assets/Nulia-v${VERSION}-release.apk" \
+            "staging-assets/Nulia.Setup.${VERSION}.exe" \
+            "staging-assets/nulia-${VERSION}-x86_64.AppImage" \
+            "staging-assets/nulia_${VERSION}_amd64.deb" \
+            "staging-assets/nulia-${VERSION}-x64.pkg.tar.zst"
+          assets="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+          for expected in "${expected_assets[@]}"; do
+            printf '%s\n' "$assets" | grep -Fxq "$expected" || { echo "Missing public asset: $expected" >&2; exit 1; }
+          done
+          trap - EXIT
+
+  cleanup:
+    if: always()
+    needs: [prepare, android, desktop-linux, desktop-windows, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Remove temporary draft release and tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STAGING_TAG: ${{ needs.prepare.outputs.staging_tag }}
+        run: |
+          if [[ -n "$STAGING_TAG" ]] && gh release view "$STAGING_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release delete "$STAGING_TAG" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+          fi
